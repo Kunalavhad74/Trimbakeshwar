@@ -1,0 +1,7 @@
+*.ibd
+*.frm
+*.TRN
+*.TRG
+*.opt
+*.sqlite
+project
