@@ -1,463 +1,287 @@
 <?php
 session_start();
-require_once 'config.php'; // Your database config
+require_once __DIR__ . '/config.php';
 
-// Initialize variables
-$errors = [];
-$booking_data = [];
-
-// Handle form submission
-if ($_SERVER['REQUEST_METHOD'] == 'POST') {
-    // Get form data
-    $full_name = trim($_POST['full_name']);
-    $phone = trim($_POST['phone']);
-    $email = trim($_POST['email']);
-    $seva_id = $_POST['seva_id'];
-    $booking_date = $_POST['booking_date'];
-    $gotra = trim($_POST['gotra']);
-    $no_of_people = $_POST['no_of_people'];
-    $address = trim($_POST['address']);
-    $special_requests = trim($_POST['special_requests']);
-    
-    // Validation
-    if (empty($full_name)) $errors[] = "Full name is required";
-    if (empty($phone)) $errors[] = "Phone number is required";
-    if (empty($email) || !filter_var($email, FILTER_VALIDATE_EMAIL)) $errors[] = "Valid email is required";
-    if (empty($seva_id)) $errors[] = "Please select a seva";
-    if (empty($booking_date)) $errors[] = "Booking date is required";
-    
-    if (empty($errors)) {
-        // Generate booking ID
-        $booking_id = 'SEVA' . date('Ymd') . rand(1000, 9999);
-        
-        // Get seva details
-        $seva_stmt = $conn->prepare("SELECT seva_name, price FROM seva_types WHERE id = ?");
-        $seva_stmt->bind_param("i", $seva_id);
-        $seva_stmt->execute();
-        $seva_result = $seva_stmt->get_result();
-        $seva = $seva_result->fetch_assoc();
-        $seva_stmt->close();
-        
-        $total_amount = $seva['price'] * $no_of_people;
-        
-        // Store booking data in session for payment page
-        $_SESSION['booking_data'] = [
-            'booking_id' => $booking_id,
-            'seva_id' => $seva_id,
-            'seva_name' => $seva['seva_name'],
-            'seva_price' => $seva['price'],
-            'booking_date' => $booking_date,
-            'full_name' => $full_name,
-            'phone' => $phone,
-            'email' => $email,
-            'gotra' => $gotra,
-            'no_of_people' => $no_of_people,
-            'address' => $address,
-            'special_requests' => $special_requests,
-            'total_amount' => $total_amount,
-            'net_amount' => $total_amount
-        ];
-        
-        // Redirect to payment page
-        header("Location: payment.php");
-        exit();
-    }
+if (!isset($_SESSION['user_id'])) {
+    header("Location: login.php");
+    exit();
 }
+
+$user_id = $_SESSION['user_id'];
+$error = '';
+$success = '';
+
+
+
+// Get user details
+$user_stmt = $conn->prepare("SELECT name, phone, email FROM users WHERE id = ?");
+$user_stmt->bind_param("i", $user_id);
+$user_stmt->execute();
+$user_result = $user_stmt->get_result();
+$user = $user_result->fetch_assoc();
 
 // Fetch available sevas
 $seva_query = "SELECT id, seva_name, price, description FROM seva_types WHERE is_available = 1 ORDER BY category_id, price";
 $seva_result = $conn->query($seva_query);
+$sevas = [];
+while ($row = $seva_result->fetch_assoc()) {
+    $sevas[] = $row;
+}
+
+// Get recent seva bookings
+$recent_stmt = $conn->prepare("
+    SELECT sb.*, st.seva_name 
+    FROM seva_bookings sb 
+    JOIN seva_types st ON sb.seva_id = st.id 
+    WHERE sb.email = ? 
+    ORDER BY sb.created_at DESC 
+    LIMIT 5
+");
+$recent_stmt->bind_param("s", $user['email']);
+$recent_stmt->execute();
+$recent_result = $recent_stmt->get_result();
+$recent_bookings = $recent_result->fetch_all(MYSQLI_ASSOC);
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['book_seva'])) {
+    $seva_id = intval($_POST['seva_id']);
+    $booking_date = $_POST['booking_date'];
+    $people = intval($_POST['no_of_people']);
+    
+    // Find price
+    $price = 0;
+    foreach($sevas as $s) {
+        if($s['id'] == $seva_id) $price = $s['price'];
+    }
+    
+    $total_amount = $price * $people;
+    $booking_id = 'SEVA' . date('Ymd') . rand(1000, 9999);
+    
+    // Handle file upload
+    $screenshot_path = null;
+    if (isset($_FILES['screenshot']) && $_FILES['screenshot']['error'] === UPLOAD_ERR_OK) {
+        $upload_dir = 'uploads/payments/';
+        if (!is_dir($upload_dir)) mkdir($upload_dir, 0777, true);
+        
+        $file_ext = strtolower(pathinfo($_FILES['screenshot']['name'], PATHINFO_EXTENSION));
+        $allowed = ['jpg', 'jpeg', 'png', 'webp'];
+        
+        if (in_array($file_ext, $allowed)) {
+            $new_filename = 'seva_' . time() . '_' . $user_id . '.' . $file_ext;
+            $target_path = $upload_dir . $new_filename;
+            
+            if (move_uploaded_file($_FILES['screenshot']['tmp_name'], $target_path)) {
+                $screenshot_path = $target_path;
+            } else {
+                $error = "Failed to upload screenshot.";
+            }
+        } else {
+            $error = "Invalid file type. Only JPG, PNG, WEBP allowed.";
+        }
+    } else {
+        $error = "Payment screenshot is required.";
+    }
+    
+    if (empty($error)) {
+        $stmt = $conn->prepare("
+            INSERT INTO seva_bookings 
+            (booking_id, full_name, phone, email, seva_id, booking_date, people, total_amount, payment_id, payment_status, payment_screenshot) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting for confirmation', ?)
+        ");
+        
+        $payment_id = 'QR_MANUAL_' . rand(10000, 99999);
+        
+        $stmt->bind_param(
+            "ssssisidss",
+            $booking_id,
+            $user['name'],
+            $user['phone'],
+            $user['email'],
+            $seva_id,
+            $booking_date,
+            $people,
+            $total_amount,
+            $payment_id,
+            $screenshot_path
+        );
+        
+        if ($stmt->execute()) {
+            $success = "Seva booked successfully! Booking ID: $booking_id. Status: Waiting for confirmation.";
+            
+            // Refresh recent list
+            $recent_stmt->execute();
+            $recent_bookings = $recent_stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+        } else {
+            $error = "Failed to submit booking.";
+        }
+    }
+}
 ?>
 
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Book Seva - Trimbakeshwar Temple</title>
-    <style>
-        :root {
-            --saffron: #ff6b00;
-            --maroon: #8b0000;
-            --gold: #ffcc33;
-            --brown: #3a2618;
-        }
-        
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-        
-        body {
-            font-family: 'Arial', sans-serif;
-            background: linear-gradient(135deg, var(--maroon) 0%, var(--brown) 100%);
-            min-height: 100vh;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            padding: 20px;
-        }
-        
-        .container {
-            background: white;
-            border-radius: 20px;
-            box-shadow: 0 20px 60px rgba(0,0,0,0.3);
-            width: 100%;
-            max-width: 500px;
-            overflow: hidden;
-        }
-        
-        .header {
-            background: linear-gradient(to right, var(--maroon), var(--saffron));
-            color: white;
-            padding: 30px;
-            text-align: center;
-        }
-        
-        .header h1 {
-            font-size: 28px;
-            margin-bottom: 10px;
-        }
-        
-        .header p {
-            opacity: 0.9;
-            font-size: 14px;
-        }
-        
-        .form-container {
-            padding: 30px;
-        }
-        
-        .form-group {
-            margin-bottom: 20px;
-        }
-        
-        .form-group label {
-            display: block;
-            margin-bottom: 8px;
-            font-weight: 600;
-            color: #333;
-            font-size: 14px;
-        }
-        
-        .form-group input,
-        .form-group select,
-        .form-group textarea {
-            width: 100%;
-            padding: 12px 15px;
-            border: 2px solid #e2e8f0;
-            border-radius: 10px;
-            font-size: 16px;
-            transition: all 0.3s;
-        }
-        
-        .form-group input:focus,
-        .form-group select:focus,
-        .form-group textarea:focus {
-            outline: none;
-            border-color: var(--saffron);
-            box-shadow: 0 0 0 3px rgba(255, 107, 0, 0.1);
-        }
-        
-        .form-group textarea {
-            min-height: 80px;
-            resize: vertical;
-        }
-        
-        .form-row {
-            display: flex;
-            gap: 15px;
-        }
-        
-        .form-row .form-group {
-            flex: 1;
-        }
-        
-        .seva-options {
-            border: 2px solid #e2e8f0;
-            border-radius: 10px;
-            padding: 15px;
-            max-height: 200px;
-            overflow-y: auto;
-        }
-        
-        .seva-option {
-            padding: 12px;
-            border-radius: 8px;
-            cursor: pointer;
-            margin-bottom: 8px;
-            transition: all 0.3s;
-            border: 2px solid #e2e8f0;
-        }
-        
-        .seva-option:hover {
-            background: #f8fafc;
-        }
-        
-        .seva-option.selected {
-            border-color: var(--saffron);
-            background: #fff8eb;
-        }
-        
-        .seva-name {
-            font-weight: 600;
-            color: #333;
-        }
-        
-        .seva-price {
-            float: right;
-            color: #10b981;
-            font-weight: 600;
-        }
-        
-        .seva-desc {
-            font-size: 12px;
-            color: #666;
-            margin-top: 4px;
-        }
-        
-        .book-btn {
-            background: linear-gradient(to right, var(--maroon), var(--saffron));
-            color: white;
-            border: false;
-            padding: 16px;
-            width: 100%;
-            border-radius: 12px;
-            font-size: 18px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.3s;
-            margin-top: 10px;
-        }
-        
-        .book-btn:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 10px 25px rgba(255, 107, 0, 0.3);
-        }
-        
-        .book-btn:active {
-            transform: translateY(0);
-        }
-        
-        .alert {
-            padding: 15px;
-            border-radius: 10px;
-            margin-bottom: 20px;
-            font-size: 14px;
-        }
-        
-        .alert-error {
-            background: #fee2e2;
-            color: #991b1b;
-            border: 1px solid #f87171;
-        }
-        
-        @media (max-width: 480px) {
-            .container {
-                border-radius: 15px;
-            }
-            
-            .header {
-                padding: 20px;
-            }
-            
-            .form-container {
-                padding: 20px;
-            }
-            
-            .form-row {
-                flex-direction: column;
-                gap: 0;
-            }
-        }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Book Online Seva - Trimbakeshwar</title>
+<link rel="stylesheet" href="assets/css/modern-ui.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 </head>
 <body>
-    <div class="container">
-        <div class="header">
-            <h1>🛕 Book Seva</h1>
-            <p>Trimbakeshwar Temple - Divine Service Registration</p>
+
+<nav class="glass-nav">
+    <div class="container" style="display:flex; justify-content:space-between; align-items:center; padding: 15px 0;">
+        <a href="index.php" style="color:#fff; text-decoration:none; font-size:1.5rem; font-weight:700;">
+            <i class="fa-solid fa-om" style="color:var(--primary-orange);"></i> TRIMBAKESHWAR
+        </a>
+        <div style="display:flex; gap:20px;">
+            <a href="index.php" class="nav-link">Home</a>
+            <a href="user_dashboard.php" class="nav-link">My Dashboard</a>
+            <a href="logout.php" class="btn btn-outline" style="padding: 8px 16px;">Logout</a>
         </div>
+    </div>
+</nav>
+
+<div class="container" style="margin-top: 40px; margin-bottom: 60px;">
+    
+    <div class="glass-panel" style="padding: 30px; margin-bottom: 30px; text-align: center;">
+        <h1 class="text-gradient" style="font-size: 2.5rem;"><i class="fa-solid fa-fire-flame-curved"></i> Book Seva & Pooja</h1>
+        <p style="color: var(--text-secondary);">Select the rituals you wish to perform, scan our QR to pay, and upload your receipt.</p>
+    </div>
+
+    <?php if ($error): ?>
+        <div style="background: rgba(255, 61, 0, 0.1); border-left: 4px solid var(--error); padding: 15px; border-radius: 8px; margin-bottom: 20px; color: var(--error);">
+            <i class="fas fa-exclamation-circle"></i> <?php echo htmlspecialchars($error); ?>
+        </div>
+    <?php endif; ?>
+    
+    <?php if ($success): ?>
+        <div style="background: rgba(0, 230, 118, 0.1); border-left: 4px solid var(--success); padding: 15px; border-radius: 8px; margin-bottom: 20px; color: var(--success);">
+            <i class="fas fa-check-circle"></i> <?php echo htmlspecialchars($success); ?>
+        </div>
+    <?php endif; ?>
+
+    <div style="display: grid; grid-template-columns: 1fr 350px; gap: 30px;">
         
-        <div class="form-container">
-            <?php if (!empty($errors)): ?>
-                <div class="alert alert-error">
-                    <?php foreach ($errors as $error): ?>
-                        <p><?php echo $error; ?></p>
-                    <?php endforeach; ?>
-                </div>
-            <?php endif; ?>
+        <!-- Booking Form Section -->
+        <div class="glass-panel" style="padding: 30px;">
+            <h3 style="margin-bottom: 20px; color: var(--primary-orange);">Seva Details</h3>
             
-            <form method="POST" action="">
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="full_name">Full Name *</label>
-                        <input type="text" id="full_name" name="full_name" 
-                               value="<?php echo htmlspecialchars($_POST['full_name'] ?? ''); ?>" 
-                               required placeholder="Enter your full name">
-                    </div>
-                    
-                    <div class="form-group">
-                        <label for="phone">Phone Number *</label>
-                        <input type="tel" id="phone" name="phone" 
-                               value="<?php echo htmlspecialchars($_POST['phone'] ?? ''); ?>" 
-                               required placeholder="+91XXXXXXXXXX">
-                    </div>
-                </div>
+            <form method="POST" enctype="multipart/form-data">
                 
-                <div class="form-group">
-                    <label for="email">Email Address *</label>
-                    <input type="email" id="email" name="email" 
-                           value="<?php echo htmlspecialchars($_POST['email'] ?? ''); ?>" 
-                           required placeholder="your@email.com">
-                </div>
-                
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="gotra">Gotra (Optional)</label>
-                        <input type="text" id="gotra" name="gotra" 
-                               value="<?php echo htmlspecialchars($_POST['gotra'] ?? ''); ?>" 
-                               placeholder="Your gotra">
+                <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 20px; margin-bottom: 20px;">
+                    <div class="form-group" style="margin: 0;">
+                        <label class="form-label">Booking Date *</label>
+                        <input type="date" name="booking_date" class="form-control" required min="<?php echo date('Y-m-d'); ?>">
                     </div>
-                    
-                    <div class="form-group">
-                        <label for="no_of_people">Number of People *</label>
-                        <select id="no_of_people" name="no_of_people" required>
-                            <option value="1" <?php echo ($_POST['no_of_people'] ?? 1) == 1 ? 'selected' : ''; ?>>1 Person</option>
-                            <option value="2" <?php echo ($_POST['no_of_people'] ?? 1) == 2 ? 'selected' : ''; ?>>2 People</option>
-                            <option value="3" <?php echo ($_POST['no_of_people'] ?? 1) == 3 ? 'selected' : ''; ?>>3 People</option>
-                            <option value="4" <?php echo ($_POST['no_of_people'] ?? 1) == 4 ? 'selected' : ''; ?>>4 People</option>
-                            <option value="5" <?php echo ($_POST['no_of_people'] ?? 1) == 5 ? 'selected' : ''; ?>>5 People</option>
-                            <option value="6" <?php echo ($_POST['no_of_people'] ?? 1) == 6 ? 'selected' : ''; ?>>6 People</option>
-                            <option value="7" <?php echo ($_POST['no_of_people'] ?? 1) == 7 ? 'selected' : ''; ?>>7 People</option>
-                            <option value="8" <?php echo ($_POST['no_of_people'] ?? 1) == 8 ? 'selected' : ''; ?>>8 People</option>
-                            <option value="9" <?php echo ($_POST['no_of_people'] ?? 1) == 9 ? 'selected' : ''; ?>>9 People</option>
-                            <option value="10" <?php echo ($_POST['no_of_people'] ?? 1) == 10 ? 'selected' : ''; ?>>10 People</option>
+                    <div class="form-group" style="margin: 0;">
+                        <label class="form-label">Number of People *</label>
+                        <select id="no_of_people" name="no_of_people" class="form-control" required onchange="calculateTotal()">
+                            <?php for($i=1; $i<=10; $i++) echo "<option value='$i'>$i " . ($i==1?'Person':'People') . "</option>"; ?>
                         </select>
                     </div>
                 </div>
-                
+
                 <div class="form-group">
-                    <label for="booking_date">Booking Date *</label>
-                    <input type="date" id="booking_date" name="booking_date" 
-                           value="<?php echo htmlspecialchars($_POST['booking_date'] ?? date('Y-m-d')); ?>" 
-                           required min="<?php echo date('Y-m-d'); ?>">
-                </div>
-                
-                <div class="form-group">
-                    <label for="seva_id">Select Seva *</label>
-                    <div class="seva-options" id="sevaOptions">
-                        <?php while ($seva = $seva_result->fetch_assoc()): ?>
-                            <div class="seva-option" onclick="selectSeva(<?php echo $seva['id']; ?>)" 
-                                 data-id="<?php echo $seva['id']; ?>"
-                                 data-price="<?php echo $seva['price']; ?>"
-                                 data-name="<?php echo htmlspecialchars($seva['seva_name']); ?>">
-                                <div class="seva-name">
-                                    <?php echo htmlspecialchars($seva['seva_name']); ?>
-                                    <span class="seva-price">₹<?php echo $seva['price']; ?></span>
+                    <label class="form-label">Select Seva *</label>
+                    <div style="background: var(--bg-surface-elevated); border: 1px solid var(--border-color); border-radius: 10px; max-height: 250px; overflow-y: auto;">
+                        <?php foreach($sevas as $seva): ?>
+                        <label style="display: flex; justify-content: space-between; padding: 15px; border-bottom: 1px solid #333; cursor: pointer;">
+                            <div style="display: flex; gap: 15px; align-items: center;">
+                                <input type="radio" name="seva_id" value="<?php echo $seva['id']; ?>" data-price="<?php echo $seva['price']; ?>" required onchange="calculateTotal()">
+                                <div>
+                                    <div style="font-weight: 600;"><?php echo htmlspecialchars($seva['seva_name']); ?></div>
+                                    <div style="font-size: 0.85rem; color: var(--text-muted);"><?php echo htmlspecialchars($seva['description']); ?></div>
                                 </div>
-                                <?php if (!empty($seva['description'])): ?>
-                                    <div class="seva-desc"><?php echo htmlspecialchars($seva['description']); ?></div>
-                                <?php endif; ?>
                             </div>
-                        <?php endwhile; ?>
+                            <div style="color: var(--success); font-weight: 600;">₹<?php echo $seva['price']; ?></div>
+                        </label>
+                        <?php endforeach; ?>
                     </div>
-                    <input type="hidden" name="seva_id" id="selectedSeva" required>
                 </div>
-                
-                <div class="form-group">
-                    <label for="address">Address (Optional)</label>
-                    <textarea id="address" name="address" 
-                              placeholder="Your complete address"><?php echo htmlspecialchars($_POST['address'] ?? ''); ?></textarea>
+
+                <div class="form-group animate-fade-in" id="paymentSection" style="display: none; margin-top: 30px; border-top: 1px dashed var(--border-color); padding-top: 20px;">
+                    <h4 style="margin-bottom: 15px;">Total Amount to Pay: <span id="totalDisplay" style="color: var(--primary-orange); font-size: 1.5rem;">₹0</span></h4>
+                    <p style="color: var(--text-secondary); margin-bottom: 15px; font-size: 0.9rem;">Please scan the QR on the right, make the payment, and upload the screenshot below.</p>
+                    
+                    <label class="form-label">Upload Payment Screenshot *</label>
+                    <div class="file-upload-wrapper">
+                        <input type="file" name="screenshot" accept="image/png, image/jpeg, image/webp" class="file-upload-input" onchange="previewFile(this)">
+                        <div class="file-upload-view">
+                            <i class="fa-solid fa-cloud-arrow-up file-upload-icon"></i>
+                            <span style="font-weight: 500;" id="fileNameSpan">Drag and drop or click to browse</span>
+                        </div>
+                    </div>
+                    
+                    <button type="submit" name="book_seva" class="btn btn-primary" style="width: 100%;">Complete Booking</button>
                 </div>
-                
-                <div class="form-group">
-                    <label for="special_requests">Special Requests (Optional)</label>
-                    <textarea id="special_requests" name="special_requests" 
-                              placeholder="Any special requests or instructions"><?php echo htmlspecialchars($_POST['special_requests'] ?? ''); ?></textarea>
-                </div>
-                
-                <button type="submit" class="book-btn" id="bookButton">
-                    📿 Proceed to Payment
-                </button>
-                
-                <p style="text-align: center; margin-top: 15px; color: #666; font-size: 12px;">
-                    * Required fields<br>
-                    You will be redirected to payment page after submitting
-                </p>
             </form>
         </div>
-    </div>
-    
-    <script>
-        // Set min date to today
-        document.getElementById('booking_date').min = new Date().toISOString().split('T')[0];
-        
-        // Auto-select tomorrow as default date
-        const tomorrow = new Date();
-        tomorrow.setDate(tomorrow.getDate() + 1);
-        document.getElementById('booking_date').value = tomorrow.toISOString().split('T')[0];
-        
-        // Seva selection
-        let selectedSeva = null;
-        let selectedSevaPrice = 0;
-        
-        function selectSeva(sevaId) {
-            // Remove selected class from all options
-            document.querySelectorAll('.seva-option').forEach(option => {
-                option.classList.remove('selected');
-            });
-            
-            // Add selected class to clicked option
-            const selectedOption = document.querySelector(`.seva-option[data-id="${sevaId}"]`);
-            if (selectedOption) {
-                selectedOption.classList.add('selected');
-                selectedSeva = sevaId;
-                selectedSevaPrice = selectedOption.dataset.price;
-                document.getElementById('selectedSeva').value = sevaId;
+
+        <!-- Sidebar QR Section -->
+        <div>
+            <div class="glass-panel" style="padding: 30px; text-align: center; position: sticky; top: 100px;">
+                <h3 style="color: var(--primary-orange); margin-bottom: 15px;">Temple UPI</h3>
                 
-                // Update button text with price
-                updateBookButton();
-            }
+                <div style="background: white; padding: 15px; border-radius: 12px; display: inline-block; margin-bottom: 20px;">
+                    <img src="https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=upi://pay?pa=temple@hdfc&pn=Trimbakeshwar&cu=INR" alt="UPI QR Code" style="width: 200px; height: 200px;">
+                </div>
+                
+                <h4 style="margin-bottom: 5px;">UPI ID: temple@hdfc</h4>
+                <p style="color: var(--text-muted); font-size: 0.85rem;">Name: Shri Trimbakeshwar Temple</p>
+                
+                <hr style="border: none; border-top: 1px solid var(--border-color); margin: 25px 0;">
+                
+                <div style="text-align: left;">
+                    <h4 style="margin-bottom: 15px;"><i class="fa-solid fa-history" style="color: var(--primary-orange);"></i> Recent Sevas</h4>
+                    <?php if(empty($recent_bookings)): ?>
+                        <p style="color: var(--text-muted); font-size: 0.9rem;">No recent bookings.</p>
+                    <?php else: ?>
+                        <?php foreach($recent_bookings as $b): ?>
+                            <div style="margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border-color);">
+                                <div style="display: flex; justify-content: space-between;">
+                                    <span><?php echo htmlspecialchars($b['seva_name']); ?></span>
+                                    <?php 
+                                        $c = 'status-' . str_replace(' ', '-', strtolower($b['payment_status'])); 
+                                        if($b['payment_status'] === 'waiting for confirmation') $c = 'status-waiting';
+                                    ?>
+                                    <span class="status-badge <?php echo $c; ?>" style="font-size: 0.7rem; padding: 3px 8px;"><?php echo $b['payment_status']; ?></span>
+                                </div>
+                                <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 4px;"><?php echo date('d M Y', strtotime($b['booking_date'])); ?></div>
+                            </div>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </div>
+
+    </div>
+</div>
+
+<script>
+function calculateTotal() {
+    let radios = document.getElementsByName('seva_id');
+    let price = 0;
+    for(let i = 0; i < radios.length; i++) {
+        if(radios[i].checked) {
+            price = parseFloat(radios[i].getAttribute('data-price'));
+            break;
         }
-        
-        function updateBookButton() {
-            const bookButton = document.getElementById('bookButton');
-            const peopleCount = document.getElementById('no_of_people').value;
-            const totalAmount = selectedSevaPrice * peopleCount;
-            
-            if (selectedSeva) {
-                bookButton.innerHTML = `📿 Pay ₹${totalAmount} - Continue`;
-            } else {
-                bookButton.innerHTML = '📿 Proceed to Payment';
-            }
-        }
-        
-        // Update total when people count changes
-        document.getElementById('no_of_people').addEventListener('change', updateBookButton);
-        
-        // Form validation before submission
-        document.querySelector('form').addEventListener('submit', function(e) {
-            const fullName = document.getElementById('full_name').value.trim();
-            const phone = document.getElementById('phone').value.trim();
-            const email = document.getElementById('email').value.trim();
-            const sevaId = document.getElementById('selectedSeva').value;
-            
-            if (!fullName || !phone || !email || !sevaId) {
-                e.preventDefault();
-                alert('Please fill all required fields (*)');
-                return false;
-            }
-            
-            if (!/^[+]?[0-9]{10,15}$/.test(phone.replace(/[\s\-]/g, ''))) {
-                e.preventDefault();
-                alert('Please enter a valid phone number');
-                return false;
-            }
-            
-            return true;
-        });
-    </script>
+    }
+    
+    let people = parseInt(document.getElementById('no_of_people').value);
+    
+    if(price > 0) {
+        document.getElementById('paymentSection').style.display = 'block';
+        document.getElementById('totalDisplay').innerText = '₹' + (price * people);
+    }
+}
+
+function previewFile(input) {
+    if (input.files && input.files[0]) {
+        document.getElementById('fileNameSpan').innerText = input.files[0].name;
+    }
+}
+</script>
+
 </body>
 </html>

@@ -1,48 +1,91 @@
 <?php
-// donation_form.php
 session_start();
+require_once __DIR__ . '/config.php';
 
-/* ---------- DATABASE CONFIG ---------- */
-define('DB_HOST', 'localhost');
-define('DB_NAME', 'trimbakeshwar');
-define('DB_USER', 'root');
-define('DB_PASS', '');
-
-/* ---------- CONNECT DATABASE ---------- */
-try {
-    $db = new PDO(
-        "mysql:host=" . DB_HOST . ";dbname=" . DB_NAME . ";charset=utf8",
-        DB_USER,
-        DB_PASS,
-        [
-            PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-            PDO::ATTR_EMULATE_PREPARES => false
-        ]
-    );
-} catch (PDOException $e) {
-    die("Database connection failed: " . $e->getMessage());
+if (!isset($_SESSION['user_id'])) {
+    header("Location: login.php");
+    exit();
 }
 
-// Get parameters from URL
-$category = isset($_GET['category']) ? urldecode($_GET['category']) : 'General Donation';
-$amount = (isset($_GET['amount']) && $_GET['amount'] !== '') ? floatval($_GET['amount']) : 0;
+$user_id = $_SESSION['user_id'];
+$error = '';
+$success = '';
 
-// Check if user is logged in as devotee
-$devotee_id = null;
-$devotee_name = '';
-$devotee_email = '';
-$devotee_phone = '';
+// Get user details
+$user_stmt = $conn->prepare("SELECT name, phone, email FROM users WHERE id = ?");
+$user_stmt->bind_param("i", $user_id);
+$user_stmt->execute();
+$user_result = $user_stmt->get_result();
+$user = $user_result->fetch_assoc();
 
-if(isset($_SESSION['devotee_id'])) {
-    $devotee_id = $_SESSION['devotee_id'];
-    // Fetch devotee details
-    $stmt = $db->prepare("SELECT full_name, email, phone FROM devotees WHERE id = ?");
-    $stmt->execute([$devotee_id]);
-    $devotee = $stmt->fetch(PDO::FETCH_ASSOC);
-    if($devotee) {
-        $devotee_name = $devotee['full_name'];
-        $devotee_email = $devotee['email'];
-        $devotee_phone = $devotee['phone'];
+// Get categories
+$categories = getDonationCategories($conn);
+
+// Get recent transactions
+$recent_stmt = $conn->prepare("SELECT amount, category, status, created_at FROM donations WHERE email = ? ORDER BY created_at DESC LIMIT 5");
+$recent_stmt->bind_param("s", $user['email']);
+$recent_stmt->execute();
+$recent_result = $recent_stmt->get_result();
+$recent_donations = $recent_result->fetch_all(MYSQLI_ASSOC);
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['submit_donation'])) {
+    $amount = floatval($_POST['amount']);
+    $category = $_POST['category'];
+    $purpose = trim($_POST['purpose'] ?? '');
+    
+    if ($amount < 1) {
+        $error = "Minimum donation is ₹1";
+    } else {
+        // Handle file upload
+        $screenshot_path = null;
+        if (isset($_FILES['screenshot']) && $_FILES['screenshot']['error'] === UPLOAD_ERR_OK) {
+            $upload_dir = 'uploads/payments/';
+            if (!is_dir($upload_dir)) mkdir($upload_dir, 0777, true);
+            
+            $file_ext = strtolower(pathinfo($_FILES['screenshot']['name'], PATHINFO_EXTENSION));
+            $allowed = ['jpg', 'jpeg', 'png', 'webp'];
+            
+            if (in_array($file_ext, $allowed)) {
+                $new_filename = 'donation_' . time() . '_' . $user_id . '.' . $file_ext;
+                $target_path = $upload_dir . $new_filename;
+                
+                if (move_uploaded_file($_FILES['screenshot']['tmp_name'], $target_path)) {
+                    $screenshot_path = $target_path;
+                } else {
+                    $error = "Failed to upload screenshot.";
+                }
+            } else {
+                $error = "Invalid file type. Only JPG, PNG, WEBP allowed.";
+            }
+        } else {
+            $error = "Payment screenshot is required.";
+        }
+        
+        if (empty($error)) {
+            $payment_data = [
+                'name' => $user['name'],
+                'phone' => $user['phone'],
+                'email' => $user['email'],
+                'amount' => $amount,
+                'category' => $category,
+                'purpose' => $purpose,
+                'anonymous' => isset($_POST['anonymous']) ? 1 : 0,
+                'screenshot_path' => $screenshot_path
+            ];
+            
+            // This function is defined in my updated config.php
+            $result = initiateManualPayment($conn, $payment_data);
+            
+            if ($result['success']) {
+                $success = "Donation received! Transaction ID: " . $result['transaction_id'] . ". Status: Waiting for confirmation.";
+                
+                // refresh
+                $recent_stmt->execute();
+                $recent_donations = $recent_stmt->get_result()->fetch_all(MYSQLI_ASSOC);
+            } else {
+                $error = $result['error'];
+            }
+        }
     }
 }
 ?>
@@ -50,505 +93,152 @@ if(isset($_SESSION['devotee_id'])) {
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Donation Form - Trimbakeshwar Temple</title>
-    
-    <!-- Font Awesome -->
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    
-    <!-- Google Fonts -->
-    <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Playfair+Display:wght@700;800&family=Tangerine:wght@700&display=swap" rel="stylesheet">
-    
-    <style>
-        :root {
-            --gold: #DAA520;
-            --deep-gold: #B8860B;
-            --saffron: #FF8C00;
-            --maroon: #800000;
-            --holy-red: #8B0000;
-            --light: #FFF8E1;
-            --dark: #1a0a00;
-            --success: #28a745;
-            --warning: #ffc107;
-            --info: #17a2b8;
-        }
-        
-        * {
-            margin: 0;
-            padding: 0;
-            box-sizing: border-box;
-        }
-        
-        body {
-            font-family: 'Poppins', sans-serif;
-            background: linear-gradient(135deg, #1a0a00 0%, #2d1a0f 100%);
-            color: var(--light);
-            min-height: 100vh;
-            padding: 20px;
-        }
-        
-        .donation-container {
-            max-width: 800px;
-            margin: 50px auto;
-            background: rgba(255, 255, 255, 0.05);
-            backdrop-filter: blur(10px);
-            border-radius: 20px;
-            padding: 40px;
-            border: 2px solid var(--gold);
-            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
-        }
-        
-        .header {
-            text-align: center;
-            margin-bottom: 40px;
-        }
-        
-        .header h1 {
-            font-family: 'Tangerine', cursive;
-            font-size: 3.5rem;
-            color: var(--gold);
-            margin-bottom: 10px;
-        }
-        
-        .header p {
-            color: rgba(255,255,255,0.8);
-        }
-        
-        .donation-summary {
-            background: rgba(139, 0, 0, 0.2);
-            border-radius: 15px;
-            padding: 25px;
-            margin-bottom: 30px;
-            border: 1px solid rgba(218, 165, 32, 0.3);
-        }
-        
-        .summary-item {
-            display: flex;
-            justify-content: space-between;
-            padding: 10px 0;
-            border-bottom: 1px solid rgba(255,255,255,0.1);
-        }
-        
-        .summary-item:last-child {
-            border-bottom: none;
-        }
-        
-        .form-group {
-            margin-bottom: 25px;
-        }
-        
-        .form-group label {
-            display: block;
-            color: var(--gold);
-            margin-bottom: 8px;
-            font-weight: 500;
-        }
-        
-        .form-control {
-            width: 100%;
-            padding: 15px;
-            background: rgba(255, 255, 255, 0.1);
-            border: 1px solid rgba(218, 165, 32, 0.3);
-            border-radius: 10px;
-            color: white;
-            font-size: 1rem;
-        }
-        
-        .form-control:focus {
-            outline: none;
-            border-color: var(--gold);
-        }
-        
-        .book-btn {
-            background: linear-gradient(135deg, var(--saffron), var(--gold));
-            color: white;
-            border: none;
-            padding: 15px 30px;
-            border-radius: 50px;
-            font-weight: 600;
-            cursor: pointer;
-            width: 100%;
-            font-size: 1.1rem;
-            transition: all 0.3s ease;
-        }
-        
-        .book-btn:hover {
-            transform: translateY(-3px);
-            box-shadow: 0 5px 15px rgba(218, 165, 32, 0.4);
-        }
-        
-        .back-btn {
-            display: inline-block;
-            color: var(--gold);
-            text-decoration: none;
-            margin-top: 20px;
-            font-size: 0.9rem;
-        }
-        
-        .back-btn:hover {
-            text-decoration: underline;
-        }
-        
-        .payment-options {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-            gap: 15px;
-            margin: 20px 0;
-        }
-        
-        .payment-option {
-            background: rgba(255,255,255,0.05);
-            padding: 20px;
-            border-radius: 10px;
-            text-align: center;
-            cursor: pointer;
-            border: 2px solid transparent;
-            transition: all 0.3s ease;
-        }
-        
-        .payment-option:hover {
-            border-color: var(--gold);
-            background: rgba(218,165,32,0.1);
-        }
-        
-        .payment-option.active {
-            border-color: var(--gold);
-            background: rgba(218,165,32,0.2);
-        }
-        
-        .amount-buttons {
-            display: grid;
-            grid-template-columns: repeat(4, 1fr);
-            gap: 10px;
-            margin: 15px 0;
-        }
-        
-        .amount-btn {
-            padding: 12px;
-            background: rgba(218,165,32,0.1);
-            border: 1px solid rgba(218,165,32,0.3);
-            color: white;
-            border-radius: 8px;
-            cursor: pointer;
-            transition: all 0.3s ease;
-        }
-        
-        .amount-btn:hover {
-            background: rgba(218,165,32,0.3);
-        }
-        
-        .amount-btn.active {
-            background: var(--gold);
-            color: var(--dark);
-        }
-        
-        .login-reminder {
-            background: rgba(255,193,7,0.1);
-            border: 1px solid rgba(255,193,7,0.3);
-            border-radius: 10px;
-            padding: 15px;
-            margin: 20px 0;
-            text-align: center;
-        }
-        
-        .login-reminder a {
-            color: var(--gold);
-            text-decoration: none;
-            font-weight: 600;
-        }
-        
-        .login-reminder a:hover {
-            text-decoration: underline;
-        }
-    </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Make a Donation - Trimbakeshwar</title>
+<link rel="stylesheet" href="assets/css/modern-ui.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 </head>
 <body>
-    <div class="donation-container">
-        <div class="header">
-            <h1>Complete Your Donation</h1>
-            <p>Fill in the details below to complete your donation</p>
+
+<nav class="glass-nav">
+    <div class="container" style="display:flex; justify-content:space-between; align-items:center; padding: 15px 0;">
+        <a href="index.php" style="color:#fff; text-decoration:none; font-size:1.5rem; font-weight:700;">
+            <i class="fa-solid fa-om" style="color:var(--primary-orange);"></i> TRIMBAKESHWAR
+        </a>
+        <div style="display:flex; gap:20px;">
+            <a href="index.php" class="nav-link">Home</a>
+            <a href="user_dashboard.php" class="nav-link">My Dashboard</a>
+            <a href="logout.php" class="btn btn-outline" style="padding: 8px 16px;">Logout</a>
         </div>
-        
-        <!-- Donation Summary -->
-        <div class="donation-summary">
-            <h3 style="color: var(--gold); margin-bottom: 20px;">Donation Summary</h3>
-            <div class="summary-item">
-                <span>Category:</span>
-                <span style="color: var(--gold); font-weight: 600;"><?php echo htmlspecialchars($category); ?></span>
-            </div>
-            <div class="summary-item">
-                <span>Amount:</span>
-                <span style="font-size: 1.5rem; color: var(--gold); font-weight: 700;">
-                    ₹ <span id="displayAmount"><?php echo number_format($amount); ?></span>
-                </span>
-            </div>
-            <div class="summary-item">
-                <span>Tax Benefit:</span>
-                <span style="color: var(--success);">80G Certificate Eligible</span>
-            </div>
-        </div>
-        
-        <?php if(!isset($_SESSION['devotee_id'])): ?>
-        <div class="login-reminder">
-            <i class="fas fa-info-circle" style="color: var(--warning); margin-right: 10px;"></i>
-            <span>Already have an account? <a href="devotee_login.php?redirect=donation_form.php?category=<?php echo urlencode($category); ?>&amount=<?php echo $amount; ?>">Login</a> to auto-fill your details and track your donations.</span>
-        </div>
-        <?php endif; ?>
-        
-        <!-- Donation Form -->
-        <form action="process_donation.php" method="POST" id="donationForm">
-            <input type="hidden" name="category" value="<?php echo htmlspecialchars($category); ?>">
-            <input type="hidden" name="amount" value="<?php echo htmlspecialchars($amount); ?>" id="donationAmount">
-            <?php if($devotee_id): ?>
-            <input type="hidden" name="devotee_id" value="<?php echo $devotee_id; ?>">
-            <?php endif; ?>
-            
-            <h3 style="color: var(--gold); margin-bottom: 20px;">Personal Information</h3>
-            
-            <div class="form-group">
-                <label for="fullName">Full Name *</label>
-                <input type="text" id="fullName" name="fullName" class="form-control" 
-                       value="<?php echo htmlspecialchars($devotee_name); ?>" required>
-            </div>
-            
-            <div class="form-group">
-                <label for="email">Email Address *</label>
-                <input type="email" id="email" name="email" class="form-control" 
-                       value="<?php echo htmlspecialchars($devotee_email); ?>" required>
-            </div>
-            
-            <div class="form-group">
-                <label for="phone">Phone Number *</label>
-                <input type="tel" id="phone" name="phone" class="form-control" 
-                       value="<?php echo htmlspecialchars($devotee_phone); ?>" required>
-            </div>
-            
-            <div class="form-group">
-                <label for="address">Address (Optional)</label>
-                <textarea id="address" name="address" class="form-control" rows="3" placeholder="Your full address..."></textarea>
-            </div>
-            
-            <div class="form-group">
-                <label for="pan">PAN Number (For 80G Certificate)</label>
-                <input type="text" id="pan" name="pan" class="form-control" placeholder="Optional - Enter your PAN for tax certificate">
-                <small style="color: rgba(255,255,255,0.6); font-size: 0.85rem;">Required for 80G tax exemption certificate</small>
-            </div>
-            
-            <div class="form-group">
-                <label for="prayer">Special Prayer / Message (Optional)</label>
-                <textarea id="prayer" name="prayer" class="form-control" rows="3" placeholder="Your prayer or message..."></textarea>
-            </div>
-            
-            <div style="margin-top: 30px; display: flex; gap: 15px; align-items: center;">
-                <h3 style="color: var(--gold); margin-bottom: 0;">Donation Amount:</h3>
-                <input type="number" name="custom_amount" id="customAmount" class="form-control" 
-                       style="width: 150px;" min="101" value="<?php echo $amount; ?>" 
-                       onchange="updateAmount(this.value)">
-            </div>
-            
-            <div class="amount-buttons" style="margin: 20px 0;">
-                <?php 
-                $quick_amounts = [101, 501, 1100, 2100, 5100];
-                foreach($quick_amounts as $quick_amount):
-                ?>
-                <button type="button" class="amount-btn <?php echo $quick_amount == $amount ? 'active' : ''; ?>" 
-                        data-amount="<?php echo $quick_amount; ?>" onclick="updateAmount(<?php echo $quick_amount; ?>)">
-                    ₹ <?php echo number_format($quick_amount); ?>
-                </button>
-                <?php endforeach; ?>
-            </div>
-            
-            <h3 style="color: var(--gold); margin-bottom: 20px; margin-top: 40px;">Payment Method</h3>
-            
-            <div class="payment-options">
-                <div class="payment-option" onclick="selectPayment('upi')">
-                    <div style="font-size: 2.5rem; margin-bottom: 10px;">📱</div>
-                    <div>UPI / QR Code</div>
-                </div>
-                <div class="payment-option" onclick="selectPayment('card')">
-                    <div style="font-size: 2.5rem; margin-bottom: 10px;">💳</div>
-                    <div>Credit/Debit Card</div>
-                </div>
-                <div class="payment-option" onclick="selectPayment('netbanking')">
-                    <div style="font-size: 2.5rem; margin-bottom: 10px;">🏦</div>
-                    <div>Net Banking</div>
-                </div>
-                <div class="payment-option" onclick="selectPayment('wallet')">
-                    <div style="font-size: 2.5rem; margin-bottom: 10px;">💰</div>
-                    <div>Wallet</div>
-                </div>
-            </div>
-            
-            <input type="hidden" name="payment_method" id="paymentMethod" required>
-            
-            <div id="paymentDetails" style="display: none; margin: 20px 0; padding: 20px; background: rgba(0,0,0,0.3); border-radius: 10px;">
-                <!-- Payment details will be shown here -->
-            </div>
-            
-            <div style="margin-top: 30px; padding: 20px; background: rgba(0,100,0,0.1); border-radius: 10px;">
-                <h4 style="color: var(--success); margin-bottom: 10px;">
-                    <i class="fas fa-check-circle"></i> What happens next?
-                </h4>
-                <ul style="padding-left: 20px; color: rgba(255,255,255,0.8);">
-                    <li>You will receive payment confirmation via email/SMS</li>
-                    <li>80G certificate will be emailed within 7 working days</li>
-                    <li>Receipt will be available in your account</li>
-                    <li>Monthly impact report will be shared</li>
-                </ul>
-            </div>
-            
-            <div style="margin-top: 30px; display: flex; gap: 15px;">
-                <button type="submit" class="book-btn" id="submitBtn">
-                    <i class="fas fa-lock"></i> Proceed to Payment
-                </button>
-                <a href="darshan.php" class="book-btn" style="background: rgba(255,255,255,0.1); text-align: center; text-decoration: none;">
-                    <i class="fas fa-arrow-left"></i> Back to Dashboard
-                </a>
-            </div>
-        </form>
     </div>
+</nav>
+
+<div class="container" style="margin-top: 40px; margin-bottom: 60px;">
     
-    <script>
-        let selectedPaymentMethod = '';
+    <div class="glass-panel" style="padding: 30px; margin-bottom: 30px; text-align: center;">
+        <h1 class="text-gradient" style="font-size: 2.5rem;"><i class="fa-solid fa-hand-holding-heart"></i> Temple Contributions</h1>
+        <p style="color: var(--text-secondary);">Your generic contributions support the temple's daily operations, Vedic education, and food distribution.</p>
+    </div>
+
+    <?php if ($error): ?>
+        <div style="background: rgba(255, 61, 0, 0.1); border-left: 4px solid var(--error); padding: 15px; border-radius: 8px; margin-bottom: 20px; color: var(--error);">
+            <i class="fas fa-exclamation-circle"></i> <?php echo htmlspecialchars($error); ?>
+        </div>
+    <?php endif; ?>
+    
+    <?php if ($success): ?>
+        <div style="background: rgba(0, 230, 118, 0.1); border-left: 4px solid var(--success); padding: 15px; border-radius: 8px; margin-bottom: 20px; color: var(--success);">
+            <i class="fas fa-check-circle"></i> <?php echo htmlspecialchars($success); ?>
+        </div>
+    <?php endif; ?>
+
+    <div style="display: grid; grid-template-columns: 1fr 350px; gap: 30px;">
         
-        function selectPayment(method) {
-            selectedPaymentMethod = method;
-            document.getElementById('paymentMethod').value = method;
+        <!-- Booking Form Section -->
+        <div class="glass-panel" style="padding: 30px;">
+            <h3 style="margin-bottom: 20px; color: var(--primary-orange);">Donation Details</h3>
             
-            // Remove active class from all payment options
-            document.querySelectorAll('.payment-option').forEach(option => {
-                option.classList.remove('active');
-            });
-            
-            // Add active class to selected option
-            event.target.closest('.payment-option').classList.add('active');
-            
-            // Show payment details
-            showPaymentDetails(method);
-        }
-        
-        function showPaymentDetails(method) {
-            const paymentDetails = document.getElementById('paymentDetails');
-            let detailsHTML = '';
-            
-            switch(method) {
-                case 'upi':
-                    detailsHTML = `
-                        <h4 style="color: var(--gold); margin-bottom: 15px;">UPI Payment Details</h4>
-                        <div style="text-align: center;">
-                            <div style="padding: 20px; background: white; border-radius: 10px; display: inline-block; margin-bottom: 15px;">
-                                <!-- QR Code Placeholder -->
-                                <div style="width: 150px; height: 150px; background: #f0f0f0; display: flex; align-items: center; justify-content: center;">
-                                    <div style="text-align: center;">
-                                        <div style="font-size: 3rem;">📱</div>
-                                        <div style="color: #666; font-size: 0.8rem;">QR Code</div>
-                                    </div>
+            <form method="POST" enctype="multipart/form-data">
+                
+                <div class="form-group">
+                    <label class="form-label">Category *</label>
+                    <select name="category" class="form-control" required>
+                        <?php foreach($categories as $cat): ?>
+                            <option value="<?php echo htmlspecialchars($cat['name']); ?>">
+                                <?php echo htmlspecialchars($cat['name']); ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label">Amount (₹) *</label>
+                    <input type="number" name="amount" id="donationAmount" class="form-control" placeholder="Enter Amount" required min="1" onkeyup="updateTotal()">
+                </div>
+
+                <div class="form-group">
+                    <label class="form-label">Purpose/Note (Optional)</label>
+                    <input type="text" name="purpose" class="form-control" placeholder="For blessing of...">
+                </div>
+
+                <div class="form-group">
+                    <label style="display: flex; align-items: center; gap: 10px; cursor: pointer; color: var(--text-secondary); font-size: 0.95rem;">
+                        <input type="checkbox" name="anonymous" value="1" style="width: 18px; height: 18px;"> Donate Anonymously
+                    </label>
+                </div>
+
+                <div class="form-group" style="margin-top: 30px; border-top: 1px dashed var(--border-color); padding-top: 20px;">
+                    <h4 style="margin-bottom: 15px;">Amount to Transfer: <span id="totalDisplay" style="color: var(--primary-orange); font-size: 1.5rem;">₹0</span></h4>
+                    <p style="color: var(--text-secondary); margin-bottom: 15px; font-size: 0.9rem;">Please scan the QR on the right, make the payment, and upload the screenshot below.</p>
+                    
+                    <label class="form-label">Upload Payment Screenshot *</label>
+                    <div class="file-upload-wrapper">
+                        <input type="file" name="screenshot" accept="image/png, image/jpeg, image/webp" class="file-upload-input" onchange="previewFile(this)" required>
+                        <div class="file-upload-view">
+                            <i class="fa-solid fa-cloud-arrow-up file-upload-icon"></i>
+                            <span style="font-weight: 500;" id="fileNameSpan">Drag and drop or click to browse</span>
+                        </div>
+                    </div>
+                    
+                    <button type="submit" name="submit_donation" class="btn btn-primary" style="width: 100%;">Submit Donation</button>
+                </div>
+            </form>
+        </div>
+
+        <!-- Sidebar QR Section -->
+        <div>
+            <div class="glass-panel" style="padding: 30px; text-align: center; position: sticky; top: 100px;">
+                <h3 style="color: var(--primary-orange); margin-bottom: 15px;">Temple UPI</h3>
+                
+                <div style="background: white; padding: 15px; border-radius: 12px; display: inline-block; margin-bottom: 20px;">
+                    <img src="https://api.qrserver.com/v1/create-qr-code/?size=200x200&data=upi://pay?pa=temple@hdfc&pn=Trimbakeshwar&cu=INR" alt="UPI QR Code" style="width: 200px; height: 200px;">
+                </div>
+                
+                <h4 style="margin-bottom: 5px;">UPI ID: temple@hdfc</h4>
+                <p style="color: var(--text-muted); font-size: 0.85rem;">Name: Shri Trimbakeshwar Temple</p>
+                
+                <hr style="border: none; border-top: 1px solid var(--border-color); margin: 25px 0;">
+                
+                <div style="text-align: left;">
+                    <h4 style="margin-bottom: 15px;"><i class="fa-solid fa-clock-rotate-left" style="color: var(--primary-orange);"></i> Recent Contributions</h4>
+                    <?php if(empty($recent_donations)): ?>
+                        <p style="color: var(--text-muted); font-size: 0.9rem;">No recent donations.</p>
+                    <?php else: ?>
+                        <?php foreach($recent_donations as $d): ?>
+                            <div style="margin-bottom: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border-color);">
+                                <div style="display: flex; justify-content: space-between;">
+                                    <span>₹<?php echo number_format($d['amount']); ?></span>
+                                    <?php 
+                                        $c = 'status-' . str_replace(' ', '-', strtolower($d['status'])); 
+                                        if($d['status'] === 'waiting for confirmation') $c = 'status-waiting';
+                                    ?>
+                                    <span class="status-badge <?php echo $c; ?>" style="font-size: 0.7rem; padding: 3px 8px;"><?php echo $d['status']; ?></span>
                                 </div>
+                                <div style="font-size: 0.8rem; color: var(--text-muted); margin-top: 4px;"><?php echo htmlspecialchars($d['category']); ?></div>
                             </div>
-                            <div style="margin-top: 15px;">
-                                <div style="color: rgba(255,255,255,0.8);">UPI ID:</div>
-                                <div style="font-family: monospace; font-size: 1.2rem; color: var(--gold); padding: 10px; background: rgba(0,0,0,0.3); border-radius: 5px; margin-top: 5px;">
-                                    trimbakeshwar@upi
-                                </div>
-                            </div>
-                        </div>
-                    `;
-                    break;
-                    
-                case 'card':
-                    detailsHTML = `
-                        <h4 style="color: var(--gold); margin-bottom: 15px;">Card Details</h4>
-                        <div style="display: grid; gap: 15px;">
-                            <input type="text" class="form-control" placeholder="Card Number" maxlength="16">
-                            <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 15px;">
-                                <input type="text" class="form-control" placeholder="MM/YY">
-                                <input type="text" class="form-control" placeholder="CVV" maxlength="3">
-                            </div>
-                            <input type="text" class="form-control" placeholder="Cardholder Name">
-                        </div>
-                    `;
-                    break;
-                    
-                case 'netbanking':
-                    detailsHTML = `
-                        <h4 style="color: var(--gold); margin-bottom: 15px;">Net Banking</h4>
-                        <select class="form-control">
-                            <option value="">Select Bank</option>
-                            <option value="sbi">State Bank of India</option>
-                            <option value="hdfc">HDFC Bank</option>
-                            <option value="icici">ICICI Bank</option>
-                            <option value="axis">Axis Bank</option>
-                            <option value="kotak">Kotak Mahindra Bank</option>
-                            <option value="pnb">Punjab National Bank</option>
-                            <option value="bob">Bank of Baroda</option>
-                        </select>
-                    `;
-                    break;
-                    
-                case 'wallet':
-                    detailsHTML = `
-                        <h4 style="color: var(--gold); margin-bottom: 15px;">Digital Wallet</h4>
-                        <div style="display: grid; gap: 10px;">
-                            <label style="color: rgba(255,255,255,0.8);">
-                                <input type="radio" name="wallet" value="paytm"> Paytm
-                            </label>
-                            <label style="color: rgba(255,255,255,0.8);">
-                                <input type="radio" name="wallet" value="phonepe"> PhonePe
-                            </label>
-                            <label style="color: rgba(255,255,255,0.8);">
-                                <input type="radio" name="wallet" value="gpay"> Google Pay
-                            </label>
-                            <label style="color: rgba(255,255,255,0.8);">
-                                <input type="radio" name="wallet" value="amazonpay"> Amazon Pay
-                            </label>
-                        </div>
-                    `;
-                    break;
-            }
-            
-            paymentDetails.innerHTML = detailsHTML;
-            paymentDetails.style.display = 'block';
-        }
-        
-        function updateAmount(newAmount) {
-            document.getElementById('donationAmount').value = newAmount;
-            document.getElementById('customAmount').value = newAmount;
-            document.getElementById('displayAmount').textContent = newAmount.toLocaleString();
-            
-            // Update button styles
-            document.querySelectorAll('.amount-btn').forEach(btn => {
-                btn.classList.remove('active');
-                if(parseInt(btn.dataset.amount) == newAmount) {
-                    btn.classList.add('active');
-                }
-            });
-        }
-        
-        // Form validation
-        document.getElementById('donationForm').addEventListener('submit', function(event) {
-            if (!selectedPaymentMethod) {
-                event.preventDefault();
-                alert('Please select a payment method');
-                return;
-            }
-            
-            const amount = parseFloat(document.getElementById('donationAmount').value);
-            if (amount < 101) {
-                event.preventDefault();
-                alert('Minimum donation amount is ₹101');
-                return;
-            }
-            
-            // Show loading
-            document.getElementById('submitBtn').innerHTML = '<i class="fas fa-spinner fa-spin"></i> Processing...';
-            document.getElementById('submitBtn').disabled = true;
-        });
-        
-        // Initialize amount buttons
-        document.getElementById('customAmount').addEventListener('input', function() {
-            updateAmount(parseFloat(this.value) || 0);
-        });
-    </script>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </div>
+
+    </div>
+</div>
+
+<script>
+function updateTotal() {
+    let amount = document.getElementById('donationAmount').value;
+    if(!amount || amount < 0) amount = 0;
+    document.getElementById('totalDisplay').innerText = '₹' + amount;
+}
+
+function previewFile(input) {
+    if (input.files && input.files[0]) {
+        document.getElementById('fileNameSpan').innerText = input.files[0].name;
+    }
+}
+</script>
+
 </body>
 </html>

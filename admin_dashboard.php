@@ -1,959 +1,385 @@
 <?php
-/*************************************************
- * Trimbakeshwar Darshan - Admin Dashboard
- * admin_dashboard.php
- *************************************************/
-
 session_start();
+require_once __DIR__ . '/config.php';
 
-// Check if user is logged in
-if (!isset($_SESSION['admin_id'])) {
-    header("Location: login.php");
-    exit;
+// Check admin
+if (!isset($_SESSION['user_id']) || $_SESSION['role'] !== 'admin') {
+    header("Location: index.php");
+    exit();
 }
 
-/* ---------- CONFIG ---------- */
-define('DB_HOST', 'localhost');
-define('DB_USER', 'root');
-define('DB_PASS', '');
-define('DB_NAME', 'trimbakeshwar');
+$success = '';
+$error = '';
 
-/* ---------- CONNECT MYSQL ---------- */
-try {
-    $pdo = new PDO("mysql:host=".DB_HOST.";dbname=".DB_NAME, DB_USER, DB_PASS, [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC
-    ]);
-} catch (PDOException $e) {
-    die("Database Connection Error: " . $e->getMessage());
-}
-
-/* ---------- LOGOUT ---------- */
-if (isset($_GET['logout'])) {
-    session_destroy();
-    header("Location: login.php");
-    exit;
-}
-
-$admin_id = $_SESSION['admin_id'];
-$admin_role = $_SESSION['admin_role'];
-$admin_name = $_SESSION['admin_name'];
-
-/* ---------- DASHBOARD ACTIONS ---------- */
-
-// TOKEN ACTIONS
-if (isset($_POST['action'])) {
-    $id = (int)$_POST['token_id'];
-    $action = $_POST['action'];
+// Handle Appove/Decline Action
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['action'])) {
+    $action = $_POST['action']; // 'approve' or 'decline'
+    $type = $_POST['type']; // 'darshan', 'seva', 'room', 'donation'
+    $record_id = intval($_POST['record_id']);
     
-    switch($action) {
-        case 'call':
-            $pdo->prepare("UPDATE darshan_tokens SET status='Called' WHERE id=?")->execute([$id]);
-            break;
-        case 'serve':
-            $pdo->prepare("UPDATE darshan_tokens SET status='Served' WHERE id=?")->execute([$id]);
-            break;
-        case 'cancel':
-            $pdo->prepare("UPDATE darshan_tokens SET status='Cancelled' WHERE id=?")->execute([$id]);
-            break;
-    }
-}
-
-// ADD NEW TOKEN
-if (isset($_POST['add_token'])) {
-    $name = trim($_POST['devotee_name']);
-    $phone = trim($_POST['phone']);
-    $slot_id = (int)$_POST['slot_id'];
+    $new_status = ($action === 'approve') ? 'approved' : 'declined';
     
-    if (!empty($name) && $slot_id > 0) {
-        // Get next token number for the slot
-        $stmt = $pdo->prepare("SELECT MAX(token_no) as max_token FROM darshan_tokens WHERE slot_id = ?");
-        $stmt->execute([$slot_id]);
-        $result = $stmt->fetch();
-        $next_token = ($result['max_token'] ?? 0) + 1;
-        
-        $pdo->prepare("INSERT INTO darshan_tokens (slot_id, name, phone, token_no, status) VALUES (?, ?, ?, ?, 'Pending')")
-            ->execute([$slot_id, $name, $phone, $next_token]);
-    }
-}
-
-/* ---------- FETCH DATA FOR DASHBOARD ---------- */
-
-// Get dashboard statistics
-$stats = $pdo->query("
-    SELECT 
-        (SELECT COUNT(*) FROM darshan_tokens WHERE DATE(issued_at) = CURDATE()) as today_tokens,
-        (SELECT COUNT(*) FROM darshan_tokens WHERE status = 'Pending') as pending_tokens,
-        (SELECT COUNT(*) FROM darshan_tokens WHERE status = 'Called') as called_tokens,
-        (SELECT COUNT(*) FROM darshan_tokens WHERE status = 'Served') as served_tokens,
-        (SELECT COUNT(*) FROM darshan_tokens) as total_tokens
-")->fetch();
-
-// Get recent tokens
-$tokens = $pdo->query("
-    SELECT t.*, s.name AS slot_name
-    FROM darshan_tokens t
-    LEFT JOIN darshan_slots s ON s.id = t.slot_id
-    ORDER BY t.issued_at DESC
-    LIMIT 50
-")->fetchAll();
-
-// Get active slots
-$slots = $pdo->query("SELECT * FROM darshan_slots ORDER BY start_time")->fetchAll();
-
-/* ---------- SIMULATOR LOGIC ---------- */
-// Ensure table exists
-$pdo->exec("CREATE TABLE IF NOT EXISTS devotee_entry_exit (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    devotee_name VARCHAR(100) NOT NULL,
-    rfid_tag VARCHAR(50) NOT NULL,
-    entry_time DATETIME NOT NULL,
-    exit_time DATETIME DEFAULT NULL,
-    status ENUM('Inside', 'Exited') DEFAULT 'Inside'
-)");
-
-// Process Actions
-if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    if (isset($_POST['simulate_entry'])) {
-        $name = trim($_POST['devotee_name']);
-        if (empty($name)) {
-            $name = "Devotee_" . rand(1000, 9999);
-        }
-        $rfid = "RFID_" . rand(10000, 99999);
-        
-        $stmt = $pdo->prepare("INSERT INTO devotee_entry_exit (devotee_name, rfid_tag, entry_time) VALUES (?, ?, NOW())");
-        $stmt->execute([$name, $rfid]);
-        
-        header("Location: admin_dashboard.php?tab=simulator");
-        exit;
+    $updated = false;
+    
+    if ($type === 'darshan') {
+        $stmt = $conn->prepare("UPDATE darshan_tokens SET status = ? WHERE id = ?");
+        $stmt->bind_param("si", $new_status, $record_id);
+    } elseif ($type === 'seva') {
+        $stmt = $conn->prepare("UPDATE seva_bookings SET payment_status = ? WHERE id = ?");
+        $stmt->bind_param("si", $new_status, $record_id);
+    } elseif ($type === 'room') {
+        $stmt = $conn->prepare("UPDATE room_bookings SET payment_status = ? WHERE id = ?");
+        $stmt->bind_param("si", $new_status, $record_id);
+    } elseif ($type === 'donation') {
+        $stmt = $conn->prepare("UPDATE donations SET status = ? WHERE id = ?");
+        $stmt->bind_param("si", $new_status, $record_id);
     }
     
-    if (isset($_POST['simulate_exit']) && isset($_POST['sim_id'])) {
-        $sim_id = (int)$_POST['sim_id'];
-        $stmt = $pdo->prepare("UPDATE devotee_entry_exit SET exit_time = NOW(), status = 'Exited' WHERE id = ?");
-        $stmt->execute([$sim_id]);
-        
-        header("Location: admin_dashboard.php?tab=simulator");
-        exit;
-    }
-    
-    if (isset($_POST['clear_data'])) {
-        $pdo->exec("TRUNCATE TABLE devotee_entry_exit");
-        
-        header("Location: admin_dashboard.php?tab=simulator");
-        exit;
+    if (isset($stmt) && $stmt->execute()) {
+        $success = ucfirst($type) . " request has been $new_status successfully.";
+    } else {
+        $error = "Failed to update status.";
     }
 }
 
-// Fetch stats
-$sim_stats = $pdo->query("
-    SELECT 
-        (SELECT COUNT(*) FROM devotee_entry_exit WHERE DATE(entry_time) = CURDATE()) as total_entered_today,
-        (SELECT COUNT(*) FROM devotee_entry_exit WHERE status = 'Inside') as currently_inside,
-        (SELECT COUNT(*) FROM devotee_entry_exit WHERE DATE(entry_time) = CURDATE() AND status = 'Exited') as total_exited_today
-")->fetch();
+// Fetch Pending Items
+$pending_darshan = $conn->query("
+    SELECT dt.*, ds.name as slot_name 
+    FROM darshan_tokens dt 
+    JOIN darshan_slots ds ON dt.slot_id = ds.id 
+    WHERE dt.status = 'waiting for confirmation' 
+    ORDER BY dt.issued_at ASC
+")->fetch_all(MYSQLI_ASSOC);
 
-// Fetch currently inside / missing devotees
-$inside_devotees = $pdo->query("SELECT * FROM devotee_entry_exit WHERE status = 'Inside' ORDER BY entry_time DESC")->fetchAll();
+$pending_sevas = $conn->query("
+    SELECT sb.*, st.seva_name 
+    FROM seva_bookings sb 
+    JOIN seva_types st ON sb.seva_id = st.id 
+    WHERE sb.payment_status = 'waiting for confirmation' 
+    ORDER BY sb.created_at ASC
+")->fetch_all(MYSQLI_ASSOC);
 
-// Fetch recent exits
-$recent_exits = $pdo->query("SELECT * FROM devotee_entry_exit WHERE status = 'Exited' ORDER BY exit_time DESC LIMIT 50")->fetchAll();
+$pending_rooms = $conn->query("
+    SELECT rb.*, r.name as room_name 
+    FROM room_bookings rb 
+    JOIN rooms r ON rb.room_id = r.id 
+    WHERE rb.payment_status = 'waiting for confirmation' 
+    ORDER BY rb.created_at ASC
+")->fetch_all(MYSQLI_ASSOC);
+
+$pending_donations = $conn->query("
+    SELECT * FROM donations 
+    WHERE status = 'waiting for confirmation' 
+    ORDER BY created_at ASC
+")->fetch_all(MYSQLI_ASSOC);
+
 ?>
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
+<meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Dashboard - Trimbakeshwar Temple</title>
+<title>Admin Dashboard - Trimbakeshwar</title>
+<link rel="stylesheet" href="assets/css/modern-ui.css">
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
 <style>
-:root {
-    --primary: #8b0000;
-    --secondary: #b8860b;
-    --light: #fff7e6;
-    --dark: #333;
-    --success: #28a745;
-    --warning: #ffc107;
-    --danger: #dc3545;
-}
-
-* {
-    margin: 0;
-    padding: 0;
-    box-sizing: border-box;
-}
-
 body {
-    font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-    background: #f8f9fa;
-    color: #333;
+    background-color: var(--bg-body); /* Dark theme base */
 }
-
-/* Header */
-.header {
-    background: linear-gradient(90deg, var(--primary), var(--secondary));
-    color: white;
-    padding: 1rem 2rem;
-    box-shadow: 0 4px 12px rgba(0,0,0,0.1);
-    position: sticky;
+.sidebar {
+    position: fixed;
     top: 0;
-    z-index: 1000;
+    left: 0;
+    width: 260px;
+    height: 100vh;
+    background: var(--bg-surface);
+    border-right: 1px solid var(--border-color);
+    padding: 30px 20px;
+    z-index: 100;
 }
-
-.header-content {
-    max-width: 1400px;
-    margin: 0 auto;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
+.main-content {
+    margin-left: 260px;
+    padding: 40px;
 }
-
-.logo-section {
-    display: flex;
-    align-items: center;
-    gap: 1rem;
+.nav-menu {
+    list-style: none;
+    padding: 0;
+    margin-top: 40px;
 }
-
-.om-symbol {
-    font-size: 2.5rem;
-    font-weight: bold;
-}
-
-.site-title h1 {
-    font-size: 1.5rem;
-    font-weight: 600;
-    line-height: 1.2;
-}
-
-.site-title .subtitle {
-    font-size: 0.9rem;
-    opacity: 0.9;
-}
-
-.user-info {
+.nav-menu li a {
     display: flex;
     align-items: center;
-    gap: 1.5rem;
-}
-
-.welcome-msg {
-    background: rgba(255,255,255,0.2);
-    padding: 0.5rem 1rem;
-    border-radius: 20px;
-    font-size: 0.9rem;
-}
-
-.logout-btn {
-    background: rgba(255,255,255,0.2);
-    color: white;
-    border: 1px solid rgba(255,255,255,0.3);
-    padding: 0.5rem 1.5rem;
-    border-radius: 20px;
-    cursor: pointer;
+    gap: 15px;
+    padding: 12px 20px;
+    color: var(--text-secondary);
     text-decoration: none;
-    font-weight: 500;
-    transition: all 0.3s;
+    border-radius: 10px;
+    transition: all 0.3s ease;
+    margin-bottom: 10px;
 }
-
-.logout-btn:hover {
-    background: rgba(255,255,255,0.3);
-    transform: translateY(-2px);
+.nav-menu li a:hover, .nav-menu li a.active {
+    background: rgba(255, 107, 0, 0.1);
+    color: var(--primary-orange);
 }
-
-/* Main Container */
-.container {
-    max-width: 1400px;
-    margin: 2rem auto;
-    padding: 0 1rem;
+.list-group {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
 }
-
-/* Dashboard Grid */
-.dashboard-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-    gap: 1.5rem;
-    margin-bottom: 2rem;
-}
-
-/* Cards */
-.card {
-    background: white;
+.list-item {
+    background: var(--bg-surface-elevated);
+    border: 1px solid var(--border-color);
     border-radius: 12px;
-    box-shadow: 0 4px 15px rgba(0,0,0,0.08);
-    padding: 1.5rem;
-    transition: transform 0.3s, box-shadow 0.3s;
-    border: 1px solid rgba(0,0,0,0.05);
-}
-
-.card:hover {
-    transform: translateY(-5px);
-    box-shadow: 0 8px 25px rgba(0,0,0,0.12);
-}
-
-.card-header {
+    padding: 20px;
     display: flex;
     justify-content: space-between;
-    align-items: center;
-    margin-bottom: 1.5rem;
-    padding-bottom: 0.75rem;
-    border-bottom: 2px solid var(--light);
+    align-items: stretch;
 }
-
-.card-title {
-    color: var(--primary);
-    font-size: 1.25rem;
-    font-weight: 600;
+.list-info {
+    flex: 1;
 }
-
-/* Stats Cards */
-.stat-card {
-    text-align: center;
-    background: linear-gradient(135deg, #fff 0%, #f8f9fa 100%);
-}
-
-.stat-icon {
-    font-size: 2.5rem;
-    margin-bottom: 1rem;
-    opacity: 0.8;
-}
-
-.stat-number {
-    font-size: 2.5rem;
-    font-weight: bold;
-    color: var(--primary);
-    margin: 0.5rem 0;
-    line-height: 1;
-}
-
-.stat-label {
-    color: #666;
-    font-size: 0.9rem;
-    text-transform: uppercase;
-    letter-spacing: 1px;
-    font-weight: 500;
-}
-
-/* Tables */
-.table-responsive {
-    overflow-x: auto;
-    margin: 1rem 0;
+.list-image {
+    width: 150px;
     border-radius: 8px;
-    background: white;
-    box-shadow: 0 2px 8px rgba(0,0,0,0.05);
-}
-
-.table {
-    width: 100%;
-    border-collapse: collapse;
-    min-width: 600px;
-}
-
-.table th {
-    background: linear-gradient(90deg, var(--primary), var(--secondary));
-    color: white;
-    padding: 1rem;
-    text-align: left;
-    font-weight: 600;
-    white-space: nowrap;
-}
-
-.table td {
-    padding: 0.75rem 1rem;
-    border-bottom: 1px solid #eee;
-}
-
-.table tbody tr:hover {
-    background-color: #f9f9f9;
-}
-
-/* Status Badges */
-.badge {
-    display: inline-block;
-    padding: 0.25rem 0.75rem;
-    border-radius: 20px;
-    font-size: 0.85rem;
-    font-weight: 600;
-    text-transform: uppercase;
-}
-
-.badge-pending {
-    background: #fff3cd;
-    color: #856404;
-}
-
-.badge-called {
-    background: #d1ecf1;
-    color: #0c5460;
-}
-
-.badge-served {
-    background: #d4edda;
-    color: #155724;
-}
-
-.badge-cancelled {
-    background: #f8d7da;
-    color: #721c24;
-}
-
-/* Buttons */
-.btn {
-    padding: 0.5rem 1rem;
-    border: none;
-    border-radius: 6px;
+    object-fit: contain;
+    background: #000;
+    border: 1px solid var(--border-color);
+    margin-left: 20px;
     cursor: pointer;
-    font-size: 0.9rem;
-    font-weight: 600;
-    transition: all 0.3s;
-    text-decoration: none;
-    display: inline-flex;
+}
+.list-actions {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 10px;
+    margin-left: 20px;
+    padding-left: 20px;
+    border-left: 1px solid var(--border-color);
+}
+/* Modal Styles */
+.modal {
+    display: none; 
+    position: fixed; 
+    z-index: 1000; 
+    left: 0;
+    top: 0;
+    width: 100%; 
+    height: 100%; 
+    overflow: auto; 
+    background-color: rgba(0,0,0,0.9); 
+    justify-content: center;
     align-items: center;
-    gap: 0.5rem;
 }
-
-.btn-sm {
-    padding: 0.25rem 0.75rem;
-    font-size: 0.85rem;
-}
-
-.btn-primary {
-    background: var(--primary);
-    color: white;
-}
-
-.btn-primary:hover {
-    background: #a00000;
-    transform: translateY(-2px);
-}
-
-.btn-success {
-    background: var(--success);
-    color: white;
-}
-
-.btn-success:hover {
-    background: #218838;
-    transform: translateY(-2px);
-}
-
-.btn-warning {
-    background: var(--warning);
-    color: #212529;
-}
-
-.btn-warning:hover {
-    background: #e0a800;
-    transform: translateY(-2px);
-}
-
-.btn-danger {
-    background: var(--danger);
-    color: white;
-}
-
-.btn-danger:hover {
-    background: #c82333;
-    transform: translateY(-2px);
-}
-
-.btn-group {
-    display: flex;
-    gap: 0.5rem;
-}
-
-/* Forms */
-.form-group {
-    margin-bottom: 1rem;
-}
-
-.form-group label {
+.modal-content {
+    margin: auto;
     display: block;
-    margin-bottom: 0.5rem;
-    color: var(--dark);
-    font-weight: 600;
-    font-size: 0.9rem;
+    max-width: 90%;
+    max-height: 90vh;
 }
-
-.form-control {
-    width: 100%;
-    padding: 0.75rem;
-    border: 1px solid #ddd;
-    border-radius: 6px;
-    font-size: 1rem;
-    transition: border 0.3s;
-}
-
-.form-control:focus {
-    outline: none;
-    border-color: var(--primary);
-    box-shadow: 0 0 0 3px rgba(139, 0, 0, 0.1);
-}
-
-.form-row {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    gap: 1rem;
-}
-
-/* Tabs */
-.tabs {
-    display: flex;
-    gap: 0.5rem;
-    margin-bottom: 1.5rem;
-    border-bottom: 2px solid #eee;
-    padding-bottom: 0.5rem;
-    flex-wrap: wrap;
-}
-
-.tab {
-    padding: 0.75rem 1.5rem;
-    background: #f8f9fa;
-    border: none;
-    border-radius: 6px 6px 0 0;
+.close {
+    position: absolute;
+    top: 15px;
+    right: 35px;
+    color: #f1f1f1;
+    font-size: 40px;
+    font-weight: bold;
     cursor: pointer;
-    font-weight: 600;
-    color: #666;
-    transition: all 0.3s;
-    white-space: nowrap;
-}
-
-.tab:hover {
-    background: #e9ecef;
-}
-
-.tab.active {
-    background: var(--primary);
-    color: white;
-}
-
-.tab-content {
-    display: none;
-    animation: fadeIn 0.3s;
-}
-
-@keyframes fadeIn {
-    from { opacity: 0; }
-    to { opacity: 1; }
-}
-
-.tab-content.active {
-    display: block;
-}
-
-/* Footer */
-.footer {
-    text-align: center;
-    padding: 2rem;
-    color: #666;
-    margin-top: 2rem;
-    border-top: 1px solid #eee;
-    font-size: 0.9rem;
-}
-
-/* Responsive */
-@media (max-width: 768px) {
-    .header-content {
-        flex-direction: column;
-        text-align: center;
-        gap: 1rem;
-    }
-    
-    .user-info {
-        flex-direction: column;
-        gap: 0.5rem;
-    }
-    
-    .dashboard-grid {
-        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-    }
-    
-    .tabs {
-        justify-content: center;
-    }
-    
-    .tab {
-        flex: 1;
-        min-width: 150px;
-        text-align: center;
-    }
-    
-    .table {
-        font-size: 0.9rem;
-    }
-    
-    .btn-group {
-        flex-direction: column;
-    }
 }
 </style>
 </head>
 <body>
-<!-- Header -->
-<header class="header">
-    <div class="header-content">
-        <div class="logo-section">
-            <div class="om-symbol">ॐ</div>
-            <div class="site-title">
-                <h1>Trimbakeshwar Temple</h1>
-                <div class="subtitle">Admin Dashboard</div>
-            </div>
-        </div>
-        
-       <div class="user-info">
-    <div class="welcome-msg">
-        Welcome, <?php echo htmlspecialchars($admin_name); ?> (<?php echo $admin_role; ?>)
-    </div>
 
- <a href="toggle_live.php?set=ON" class="logout-btn">🟢 Live ON</a>
-<a href="toggle_live.php?set=OFF" class="logout-btn">⚫ Live OFF</a>
-<a href="live.php" target="_blank" class="logout-btn">🔴 Go Live</a>
-
-    <a href="logout.php" class="logout-btn">Logout</a>
+<div class="sidebar">
+    <a href="index.php" style="color:#fff; text-decoration:none; font-size:1.5rem; font-weight:700; display:block; text-align:center;">
+        <i class="fa-solid fa-om" style="color:var(--primary-orange);"></i> ADMIN
+    </a>
+    <ul class="nav-menu">
+        <li><a href="#" class="active"><i class="fa-solid fa-clipboard-check"></i> Pending Verifications</a></li>
+        <li><a href="admin_simulator.php"><i class="fa-solid fa-qrcode"></i> Gateway Simulator</a></li>
+        <li><a href="index.php"><i class="fa-solid fa-house"></i> View Site</a></li>
+        <li><a href="logout.php" style="margin-top: 50px; color: var(--error);"><i class="fa-solid fa-right-from-bracket"></i> Logout</a></li>
+    </ul>
 </div>
 
-    </div>
-</header>
-
-<!-- Main Content -->
-<main class="container">
-    <!-- Dashboard Stats -->
-    <div class="dashboard-grid">
-        <div class="card stat-card">
-            <div class="stat-icon">📊</div>
-            <div class="stat-number"><?php echo $stats['today_tokens']; ?></div>
-            <div class="stat-label">Today's Tokens</div>
+<div class="main-content">
+    <div style="margin-bottom: 40px; display: flex; justify-content: space-between; align-items: center;">
+        <div>
+            <h1 class="text-gradient" style="margin-bottom: 5px;">Payment Verifications</h1>
+            <p style="color: var(--text-secondary);">Review uploaded screenshots and approve or decline requests.</p>
         </div>
-        
-        <div class="card stat-card">
-            <div class="stat-icon">⏳</div>
-            <div class="stat-number"><?php echo $stats['pending_tokens']; ?></div>
-            <div class="stat-label">Pending</div>
-        </div>
-        
-        <div class="card stat-card">
-            <div class="stat-icon">📢</div>
-            <div class="stat-number"><?php echo $stats['called_tokens']; ?></div>
-            <div class="stat-label">Called</div>
-        </div>
-        
-        <div class="card stat-card">
-            <div class="stat-icon">✅</div>
-            <div class="stat-number"><?php echo $stats['served_tokens']; ?></div>
-            <div class="stat-label">Served</div>
+        <div style="text-align: right;">
+            <p style="margin: 0;">Total Pending: <b style="color: var(--primary-orange);"><?php echo count($pending_darshan) + count($pending_sevas) + count($pending_rooms) + count($pending_donations); ?></b></p>
         </div>
     </div>
 
-    <!-- Tabs Navigation -->
-    <div class="tabs">
-        <button class="tab active" onclick="switchTab('tokens')">Manage Tokens</button>
-        <button class="tab" onclick="switchTab('issue-token')">Issue New Token</button>
-        <button class="tab" onclick="switchTab('simulator')" style="background:var(--danger); color:white;">Devotee Simulator</button>
-    </div>
-
-    <!-- Tab 1: Manage Tokens -->
-    <div id="tokens" class="tab-content active">
-        <div class="card">
-            <div class="card-header">
-                <h2 class="card-title">Recent Tokens</h2>
-                <span>Total: <?php echo $stats['total_tokens']; ?></span>
-            </div>
-            
-            <div class="table-responsive">
-                <table class="table">
-                    <thead>
-                        <tr>
-                            <th>Token #</th>
-                            <th>Devotee Name</th>
-                            <th>Phone</th>
-                            <th>Slot</th>
-                            <th>Status</th>
-                            <th>Issued At</th>
-                            <th>Actions</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        <?php foreach($tokens as $token): ?>
-                        <tr>
-                            <td><strong>#<?php echo $token['id']; ?></strong></td>
-                            <td><?php echo htmlspecialchars($token['name']); ?></td>
-                            <td><?php echo htmlspecialchars($token['phone']); ?></td>
-                            <td><?php echo htmlspecialchars($token['slot_name']); ?></td>
-                            <td>
-                                <?php $statusClass = 'badge-' . strtolower($token['status']); ?>
-                                <span class="badge <?php echo $statusClass; ?>">
-                                    <?php echo $token['status']; ?>
-                                </span>
-                            </td>
-                            <td><?php echo date('H:i', strtotime($token['issued_at'])); ?></td>
-                            <td>
-                                <div class="btn-group">
-                                    <?php if ($token['status'] == 'Pending'): ?>
-                                    <form method="post" style="display:inline">
-                                        <input type="hidden" name="token_id" value="<?php echo $token['id']; ?>">
-                                        <button type="submit" name="action" value="call" class="btn btn-warning btn-sm">Call</button>
-                                    </form>
-                                    <?php endif; ?>
-                                    
-                                    <?php if ($token['status'] == 'Called'): ?>
-                                    <form method="post" style="display:inline">
-                                        <input type="hidden" name="token_id" value="<?php echo $token['id']; ?>">
-                                        <button type="submit" name="action" value="serve" class="btn btn-success btn-sm">Serve</button>
-                                    </form>
-                                    <?php endif; ?>
-                                    
-                                    <?php if ($token['status'] == 'Pending' || $token['status'] == 'Called'): ?>
-                                    <form method="post" style="display:inline">
-                                        <input type="hidden" name="token_id" value="<?php echo $token['id']; ?>">
-                                        <button type="submit" name="action" value="cancel" class="btn btn-danger btn-sm" 
-                                                onclick="return confirm('Cancel this token?')">Cancel</button>
-                                    </form>
-                                    <?php endif; ?>
-                                </div>
-                            </td>
-                        </tr>
-                        <?php endforeach; ?>
-                    </tbody>
-                </table>
-            </div>
+    <?php if ($error): ?>
+        <div style="background: rgba(255, 61, 0, 0.1); border-left: 4px solid var(--error); padding: 15px; border-radius: 8px; margin-bottom: 20px; color: var(--error);">
+            <i class="fas fa-exclamation-circle"></i> <?php echo htmlspecialchars($error); ?>
         </div>
-    </div>
+    <?php endif; ?>
+    <?php if ($success): ?>
+        <div style="background: rgba(0, 230, 118, 0.1); border-left: 4px solid var(--success); padding: 15px; border-radius: 8px; margin-bottom: 20px; color: var(--success);">
+            <i class="fas fa-check-circle"></i> <?php echo htmlspecialchars($success); ?>
+        </div>
+    <?php endif; ?>
 
-    <!-- Tab 2: Issue New Token -->
-    <div id="issue-token" class="tab-content">
-        <div class="card">
-            <h2 class="card-title">Issue New Darshan Token</h2>
-            <form method="post">
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="devotee_name">Devotee Name *</label>
-                        <input type="text" class="form-control" id="devotee_name" name="devotee_name" required>
-                    </div>
-                    
-                    <div class="form-group">
-                        <label for="phone">Phone Number</label>
-                        <input type="tel" class="form-control" id="phone" name="phone">
-                    </div>
+    <!-- Darshan -->
+    <?php if(!empty($pending_darshan)): ?>
+    <div class="glass-panel" style="padding: 30px; margin-bottom: 30px;">
+        <h3 style="margin-bottom: 25px; border-bottom: 1px solid var(--border-color); padding-bottom: 10px;">Darshan Tickets (<?php echo count($pending_darshan); ?>)</h3>
+        <div class="list-group">
+            <?php foreach($pending_darshan as $d): ?>
+            <div class="list-item">
+                <div class="list-info">
+                    <h4 style="margin-bottom: 8px;">Token #<?php echo $d['token_no']; ?> - <?php echo htmlspecialchars($d['name']); ?></h4>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-phone" style="width:20px;"></i> <?php echo htmlspecialchars($d['phone']); ?></p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-clock" style="width:20px;"></i> <?php echo htmlspecialchars($d['slot_name']); ?></p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-indian-rupee-sign" style="width:20px;"></i> 500.00 (Standard)</p>
                 </div>
-                
-                <div class="form-row">
-                    <div class="form-group">
-                        <label for="slot_id">Darshan Slot *</label>
-                        <select class="form-control" id="slot_id" name="slot_id" required>
-                            <option value="">Select Slot</option>
-                            <?php foreach($slots as $slot): ?>
-                            <option value="<?php echo $slot['id']; ?>">
-                                <?php echo htmlspecialchars($slot['name']); ?> 
-                                (<?php echo $slot['start_time']; ?> - <?php echo $slot['end_time']; ?>)
-                            </option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-                </div>
-                
-                <button type="submit" name="add_token" class="btn btn-primary">
-                    Issue Token
-                </button>
-            </form>
-        </div>
-    </div>
-
-    <!-- Tab 3: Devotee Simulator -->
-    <div id="simulator" class="tab-content">
-        <div class="dashboard-grid">
-            <div class="card stat-card">
-                <div class="stat-icon">👥</div>
-                <div class="stat-number"><?php echo $sim_stats['total_entered_today']; ?></div>
-                <div class="stat-label">Total Entries Today</div>
-            </div>
-            <div class="card stat-card" style="border: 2px solid var(--danger);">
-                <div class="stat-icon" style="color:var(--danger)">⚠️</div>
-                <div class="stat-number" style="color:var(--danger)"><?php echo $sim_stats['currently_inside']; ?></div>
-                <div class="stat-label">Currently Inside / Missing</div>
-            </div>
-            <div class="card stat-card">
-                <div class="stat-icon">🚪</div>
-                <div class="stat-number"><?php echo $sim_stats['total_exited_today']; ?></div>
-                <div class="stat-label">Total Exits Today</div>
-            </div>
-        </div>
-
-        <div class="card" style="margin-bottom: 2rem;">
-            <h2 class="card-title">Simulate New Entry</h2>
-            <form method="post" style="display:flex; align-items:center; gap: 1rem; flex-wrap: wrap;">
-                <input type="text" name="devotee_name" class="form-control" placeholder="Enter Devotee Name (Optional)" style="max-width:300px;">
-                <button type="submit" name="simulate_entry" class="btn btn-success">Simulate RFID Entry</button>
-                <button type="submit" name="clear_data" class="btn btn-danger" onclick="return confirm('Clear all tracking data?');" style="margin-left:auto;">Reset All Data</button>
-            </form>
-        </div>
-
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 2rem;">
-            <!-- Missing/Inside Devotees -->
-            <div class="card" style="border-top: 4px solid var(--danger);">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1rem; border-bottom:2px solid var(--light); padding-bottom: 0.75rem;">
-                    <h2 style="color: var(--danger); font-size: 1.25rem;">Inside Temple / Missing</h2>
-                </div>
-                
-                <div class="table-responsive">
-                    <table class="table">
-                        <thead>
-                            <tr>
-                                <th>Name</th>
-                                <th>RFID Tag</th>
-                                <th>Entry Time</th>
-                                <th>Action</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php if(empty($inside_devotees)): ?>
-                            <tr><td colspan="4" style="text-align:center;">No devotees currently inside.</td></tr>
-                            <?php else: ?>
-                                <?php foreach($inside_devotees as $devotee): ?>
-                                <tr>
-                                    <td><?php echo htmlspecialchars($devotee['devotee_name']); ?></td>
-                                    <td><?php echo htmlspecialchars($devotee['rfid_tag']); ?></td>
-                                    <td><?php echo date('H:i:s', strtotime($devotee['entry_time'])); ?></td>
-                                    <td>
-                                        <form method="post" style="margin:0;">
-                                            <input type="hidden" name="sim_id" value="<?php echo $devotee['id']; ?>">
-                                            <button type="submit" name="simulate_exit" class="btn btn-primary btn-sm">Mark Exit</button>
-                                        </form>
-                                    </td>
-                                </tr>
-                                <?php endforeach; ?>
-                            <?php endif; ?>
-                        </tbody>
-                    </table>
+                <?php if($d['payment_screenshot']): ?>
+                    <img src="<?php echo htmlspecialchars($d['payment_screenshot']); ?>" class="list-image" onclick="openModal(this.src)">
+                <?php else: ?>
+                    <div style="width: 150px; display:flex; align-items:center; justify-content:center; color: var(--error); margin-left: 20px;">No Screenshot</div>
+                <?php endif; ?>
+                <div class="list-actions">
+                    <form method="POST">
+                        <input type="hidden" name="type" value="darshan">
+                        <input type="hidden" name="record_id" value="<?php echo $d['id']; ?>">
+                        <button type="submit" name="action" value="approve" class="btn" style="background: var(--success); width: 100%; margin-bottom: 10px; color:#fff; border:none;">Approve</button>
+                        <button type="submit" name="action" value="decline" class="btn btn-outline" style="border-color: var(--error); color: var(--error); width: 100%;">Decline</button>
+                    </form>
                 </div>
             </div>
-
-            <!-- Recent Exits -->
-            <div class="card" style="border-top: 4px solid var(--success);">
-                <h2 class="card-title" style="color: var(--success);">Recent Exits</h2>
-                
-                <div class="table-responsive">
-                    <table class="table">
-                        <thead>
-                            <tr>
-                                <th>Name</th>
-                                <th>RFID Tag</th>
-                                <th>Exit Time</th>
-                                <th>Duration</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php if(empty($recent_exits)): ?>
-                            <tr><td colspan="4" style="text-align:center;">No recent exits.</td></tr>
-                            <?php else: ?>
-                                <?php foreach($recent_exits as $devotee): 
-                                    $entry = strtotime($devotee['entry_time']);
-                                    $exit = strtotime($devotee['exit_time']);
-                                    $duration = round(abs($exit - $entry) / 60);
-                                ?>
-                                <tr>
-                                    <td><?php echo htmlspecialchars($devotee['devotee_name']); ?></td>
-                                    <td><?php echo htmlspecialchars($devotee['rfid_tag']); ?></td>
-                                    <td><?php echo date('H:i:s', strtotime($devotee['exit_time'])); ?></td>
-                                    <td><?php echo $duration; ?> mins</td>
-                                </tr>
-                                <?php endforeach; ?>
-                            <?php endif; ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
+            <?php endforeach; ?>
         </div>
     </div>
-</main>
+    <?php endif; ?>
 
-<!-- Footer -->
-<footer class="footer">
-    <p>© <?php echo date('Y'); ?> Shri Trimbakeshwar Jyotirling Temple, Nashik</p>
-    <p>Admin Panel v1.0 | Last Refresh: <?php echo date('H:i:s'); ?></p>
-</footer>
+
+    <!-- Sevas -->
+    <?php if(!empty($pending_sevas)): ?>
+    <div class="glass-panel" style="padding: 30px; margin-bottom: 30px;">
+        <h3 style="margin-bottom: 25px; border-bottom: 1px solid var(--border-color); padding-bottom: 10px;">Seva & Pooja (<?php echo count($pending_sevas); ?>)</h3>
+        <div class="list-group">
+            <?php foreach($pending_sevas as $s): ?>
+            <div class="list-item">
+                <div class="list-info">
+                    <h4 style="margin-bottom: 8px;">ID: <?php echo $s['booking_id']; ?> - <?php echo htmlspecialchars($s['full_name']); ?></h4>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-fire-flame-curved" style="width:20px;"></i> <?php echo htmlspecialchars($s['seva_name']); ?> (<?php echo $s['people']; ?> People)</p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-regular fa-calendar" style="width:20px;"></i> <?php echo date('d M Y', strtotime($s['booking_date'])); ?></p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-indian-rupee-sign" style="width:20px;"></i> <b style="color:var(--primary-orange);"><?php echo number_format($s['total_amount'], 2); ?></b></p>
+                </div>
+                <?php if($s['payment_screenshot']): ?>
+                    <img src="<?php echo htmlspecialchars($s['payment_screenshot']); ?>" class="list-image" onclick="openModal(this.src)">
+                <?php else: ?>
+                    <div style="width: 150px; display:flex; align-items:center; justify-content:center; color: var(--error); margin-left: 20px;">No Screenshot</div>
+                <?php endif; ?>
+                <div class="list-actions">
+                    <form method="POST">
+                        <input type="hidden" name="type" value="seva">
+                        <input type="hidden" name="record_id" value="<?php echo $s['id']; ?>">
+                        <button type="submit" name="action" value="approve" class="btn" style="background: var(--success); width: 100%; margin-bottom: 10px; color:#fff; border:none;">Approve</button>
+                        <button type="submit" name="action" value="decline" class="btn btn-outline" style="border-color: var(--error); color: var(--error); width: 100%;">Decline</button>
+                    </form>
+                </div>
+            </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+    <?php endif; ?>
+
+
+    <!-- Rooms -->
+    <?php if(!empty($pending_rooms)): ?>
+    <div class="glass-panel" style="padding: 30px; margin-bottom: 30px;">
+        <h3 style="margin-bottom: 25px; border-bottom: 1px solid var(--border-color); padding-bottom: 10px;">Room Reservations (<?php echo count($pending_rooms); ?>)</h3>
+        <div class="list-group">
+            <?php foreach($pending_rooms as $r): ?>
+            <div class="list-item">
+                <div class="list-info">
+                    <h4 style="margin-bottom: 8px;">ID: <?php echo $r['booking_id']; ?> - <?php echo htmlspecialchars($r['full_name']); ?></h4>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-bed" style="width:20px;"></i> <?php echo htmlspecialchars($r['room_name']); ?></p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-arrow-right-to-bracket text-success" style="width:20px;"></i> <?php echo date('d M Y', strtotime($r['checkin'])); ?> -> <i class="fa-solid fa-arrow-right-from-bracket text-error"></i> <?php echo date('d M Y', strtotime($r['checkout'])); ?></p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-indian-rupee-sign" style="width:20px;"></i> <b style="color:var(--primary-orange);"><?php echo number_format($r['amount'], 2); ?></b></p>
+                </div>
+                <?php if($r['payment_screenshot']): ?>
+                    <img src="<?php echo htmlspecialchars($r['payment_screenshot']); ?>" class="list-image" onclick="openModal(this.src)">
+                <?php else: ?>
+                    <div style="width: 150px; display:flex; align-items:center; justify-content:center; color: var(--error); margin-left: 20px;">No Screenshot</div>
+                <?php endif; ?>
+                <div class="list-actions">
+                    <form method="POST">
+                        <input type="hidden" name="type" value="room">
+                        <input type="hidden" name="record_id" value="<?php echo $r['id']; ?>">
+                        <button type="submit" name="action" value="approve" class="btn" style="background: var(--success); width: 100%; margin-bottom: 10px; color:#fff; border:none;">Approve</button>
+                        <button type="submit" name="action" value="decline" class="btn btn-outline" style="border-color: var(--error); color: var(--error); width: 100%;">Decline</button>
+                    </form>
+                </div>
+            </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+    <?php endif; ?>
+
+
+    <!-- Donations -->
+    <?php if(!empty($pending_donations)): ?>
+    <div class="glass-panel" style="padding: 30px; margin-bottom: 30px;">
+        <h3 style="margin-bottom: 25px; border-bottom: 1px solid var(--border-color); padding-bottom: 10px;">Donations (<?php echo count($pending_donations); ?>)</h3>
+        <div class="list-group">
+            <?php foreach($pending_donations as $dn): ?>
+            <div class="list-item">
+                <div class="list-info">
+                    <h4 style="margin-bottom: 8px;"><?php echo htmlspecialchars($dn['donor_name']); ?> <?php if($dn['anonymous']) echo '<span class="status-badge" style="font-size:0.7rem;">Anonymous</span>'; ?></h4>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-tags" style="width:20px;"></i> <?php echo htmlspecialchars($dn['category']); ?> - <?php echo htmlspecialchars($dn['purpose']); ?></p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-envelope" style="width:20px;"></i> <?php echo htmlspecialchars($dn['email']); ?></p>
+                    <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 5px;"><i class="fa-solid fa-indian-rupee-sign" style="width:20px;"></i> <b style="color:var(--primary-orange);"><?php echo number_format($dn['amount'], 2); ?></b></p>
+                </div>
+                <?php if($dn['payment_screenshot']): ?>
+                    <img src="<?php echo htmlspecialchars($dn['payment_screenshot']); ?>" class="list-image" onclick="openModal(this.src)">
+                <?php else: ?>
+                    <div style="width: 150px; display:flex; align-items:center; justify-content:center; color: var(--error); margin-left: 20px;">No Screenshot</div>
+                <?php endif; ?>
+                <div class="list-actions">
+                    <form method="POST">
+                        <input type="hidden" name="type" value="donation">
+                        <input type="hidden" name="record_id" value="<?php echo $dn['id']; ?>">
+                        <button type="submit" name="action" value="approve" class="btn" style="background: var(--success); width: 100%; margin-bottom: 10px; color:#fff; border:none;">Approve</button>
+                        <button type="submit" name="action" value="decline" class="btn btn-outline" style="border-color: var(--error); color: var(--error); width: 100%;">Decline</button>
+                    </form>
+                </div>
+            </div>
+            <?php endforeach; ?>
+        </div>
+    </div>
+    <?php endif; ?>
+
+    <?php if(empty($pending_darshan) && empty($pending_sevas) && empty($pending_rooms) && empty($pending_donations)): ?>
+        <div class="glass-panel" style="padding: 60px; text-align: center;">
+            <i class="fa-solid fa-clipboard-check" style="font-size: 4rem; color: var(--success); margin-bottom: 20px;"></i>
+            <h2>All Caught Up!</h2>
+            <p style="color: var(--text-secondary);">There are no pending requests for verification right now.</p>
+        </div>
+    <?php endif; ?>
+
+</div>
+
+<!-- Modal -->
+<div id="imageModal" class="modal">
+  <span class="close" onclick="closeModal()">&times;</span>
+  <img class="modal-content" id="img01">
+</div>
 
 <script>
-// Tab Switching Function
-function switchTab(tabName) {
-    // Hide all tab contents
-    document.querySelectorAll('.tab-content').forEach(content => {
-        content.classList.remove('active');
-    });
-    
-    // Remove active class from all tabs
-    document.querySelectorAll('.tab').forEach(tab => {
-        tab.classList.remove('active');
-    });
-    
-    // Show selected tab content
-    document.getElementById(tabName).classList.add('active');
-    
-    // Add active class to clicked tab
-    document.querySelectorAll('.tab').forEach(tab => {
-        if (tab.getAttribute('onclick') && tab.getAttribute('onclick').includes(tabName)) {
-            tab.classList.add('active');
-        }
-    });
-    
-    // Store active tab in localStorage
-    localStorage.setItem('activeTab', tabName);
+function openModal(src) {
+    document.getElementById("imageModal").style.display = "flex";
+    document.getElementById("img01").src = src;
 }
-
-// Restore active tab on page load
-document.addEventListener('DOMContentLoaded', function() {
-    const urlParams = new URLSearchParams(window.location.search);
-    const urlTab = urlParams.get('tab');
-    if (urlTab) {
-        localStorage.setItem('activeTab', urlTab);
-        // Remove query string quietly
-        window.history.replaceState(null, null, window.location.pathname);
-    }
-    const activeTab = urlTab || localStorage.getItem('activeTab') || 'tokens';
-    
-    if (document.getElementById(activeTab)) {
-        document.querySelectorAll('.tab').forEach(tab => tab.classList.remove('active'));
-        document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active'));
-        
-        // Find and activate the tab button
-        document.querySelectorAll('.tab').forEach(tab => {
-            if (tab.onclick && tab.onclick.toString().includes(activeTab)) {
-                tab.classList.add('active');
-            }
-        });
-        
-        document.getElementById(activeTab).classList.add('active');
-    }
-    
-    // Auto-refresh every 30 seconds
-    setInterval(() => {
-        if (!document.hidden) {
-            window.location.reload();
-        }
-    }, 30000);
-    
-    // Add form validation
-    const forms = document.querySelectorAll('form');
-    forms.forEach(form => {
-        form.addEventListener('submit', function(e) {
-            const required = this.querySelectorAll('[required]');
-            let valid = true;
-            
-            required.forEach(input => {
-                if (!input.value.trim()) {
-                    valid = false;
-                    input.style.borderColor = 'var(--danger)';
-                } else {
-                    input.style.borderColor = '';
-                }
-            });
-            
-            if (!valid) {
-                e.preventDefault();
-                alert('Please fill in all required fields!');
-            }
-        });
-    });
-});
-
-// Redundant confirmation removed.
+function closeModal() {
+    document.getElementById("imageModal").style.display = "none";
+}
 </script>
+
 </body>
 </html>
